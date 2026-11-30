@@ -8,11 +8,11 @@ use anyhow::{Context as _, Result};
 use serenity::all::{
     Channel, ChannelId, Command, CommandDataOption, CommandDataOptionValue, CommandInteraction,
     CommandOptionType, ComponentInteraction, ComponentInteractionDataKind, Context,
-    CreateActionRow, CreateAutocompleteResponse, CreateButton, CreateCommand, CreateCommandOption,
-    CreateInteractionResponse, CreateInteractionResponseMessage, CreateSelectMenu,
-    CreateSelectMenuKind, CreateSelectMenuOption, EditInteractionResponse, EventHandler,
-    GuildChannel, GuildId, GuildMemberUpdateEvent, Http, Interaction, Member, Permissions, Ready,
-    Role, RoleId, User, UserId,
+    CreateActionRow, CreateAttachment, CreateAutocompleteResponse, CreateButton, CreateCommand,
+    CreateCommandOption, CreateInteractionResponse, CreateInteractionResponseMessage,
+    CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, EditInteractionResponse,
+    EventHandler, GuildChannel, GuildId, GuildMemberUpdateEvent, Http, Interaction, Member,
+    Permissions, Ready, Role, RoleId, User, UserId,
 };
 use serenity::async_trait;
 use tracing::{error, info, warn};
@@ -25,6 +25,9 @@ use crate::zkill;
 
 /// Discord returns at most this many members per request.
 const MEMBER_PAGE: u64 = 1000;
+
+/// Discord takes this many characters per message.
+const DISCORD_MESSAGE: usize = 2000;
 
 /// Id of the menu that picks the character to remove.
 const UNLINK_MENU: &str = "standings:unlink";
@@ -376,7 +379,8 @@ impl Handler {
     }
 
     /// Removes one character, or all characters of a user, from the network.
-    /// The zKillBot filter for the corporations of the network and the blue contacts.
+    /// The zKillBot filter for the characters of the network. A long one comes
+    /// as a file, since it does not fit into a message.
     async fn zkill(&self, http: &Http, home: Home) -> Result<EditInteractionResponse> {
         let reply = EditInteractionResponse::new();
         let members = channel_members(http, home.guild_id, home.channel_id).await?;
@@ -389,20 +393,26 @@ impl Handler {
             .filter(|c| !c.unlink_requested && members.contains(&c.discord_user_id))
             .map(|c| c.character_id)
             .collect();
-        let affiliations = self.app.esi.affiliations(&ids).await?;
-        let blues = self.app.store.blue_contacts().await?;
-        let Some(filter) = zkill::filter(&affiliations, &blues) else {
-            return Ok(reply.content("There is nothing to watch yet: the network has no characters in a player corporation."));
+        let Some(filter) = zkill::filter(&ids) else {
+            return Ok(reply.content("The network has no characters to watch yet."));
         };
         if filter.len() > zkill::FILTER_LIMIT {
             return Ok(reply.content(format!(
-                "The filter is {} characters long, more than zKillBot can take in one message.",
-                filter.len()
+                "The filter for {} characters is {} characters long, and Discord takes at most {} in one command.",
+                ids.len(),
+                filter.len(),
+                zkill::FILTER_LIMIT
             )));
         }
-        Ok(reply.content(format!(
-            "Paste this into `/zkillbot subscribe` in the channel zKillBot posts to. It replaces the advanced filter of that channel.\n```\nadvanced:{filter}\n```"
-        )))
+        let how = "into `/zkillbot subscribe` in the channel zKillBot posts to. It replaces the advanced filter of that channel.";
+        let inline = format!("Paste this {how}\n```\nadvanced:{filter}\n```");
+        if inline.len() <= DISCORD_MESSAGE {
+            return Ok(reply.content(inline));
+        }
+        let file = CreateAttachment::bytes(format!("advanced:{filter}"), "zkill-filter.txt");
+        Ok(reply
+            .content(format!("Paste the content of this file {how}"))
+            .new_attachment(file))
     }
 
     async fn kick(&self, command: &CommandInteraction) -> Result<EditInteractionResponse> {
@@ -812,7 +822,7 @@ impl EventHandler for Handler {
                 )
                 .add_option(sub(
                     "zkill",
-                    "Print a zKillBot filter for the corporations of the network",
+                    "Print a zKillBot filter for the characters of the network",
                 ))
                 .add_option(
                     sub(
