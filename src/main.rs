@@ -11,6 +11,7 @@ mod status;
 mod store;
 mod sync;
 mod web;
+mod zkill;
 
 use std::sync::Arc;
 use std::time::Duration;

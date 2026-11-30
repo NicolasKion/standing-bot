@@ -21,6 +21,7 @@ use crate::access::Report;
 use crate::app::{App, LoginScopes};
 use crate::status::{self, truncate};
 use crate::store::{Character, Home, TrackedList};
+use crate::zkill;
 
 /// Discord returns at most this many members per request.
 const MEMBER_PAGE: u64 = 1000;
@@ -100,7 +101,7 @@ impl Handler {
             ));
         };
         // Admin commands work in any channel of the server.
-        if matches!(name, "whois" | "kick" | "add" | "blue" | "unblue") {
+        if matches!(name, "whois" | "kick" | "add" | "blue" | "unblue" | "zkill") {
             if command.guild_id != Some(home.guild_id) || !may_manage(command) {
                 return Ok(reply.content("Only members who can manage the server can run this."));
             }
@@ -109,6 +110,7 @@ impl Handler {
                 "add" => self.add_manual(command).await,
                 "blue" => self.blue(command).await,
                 "unblue" => self.unblue(command).await,
+                "zkill" => self.zkill(http, home).await,
                 _ => self.kick(command).await,
             };
         }
@@ -374,6 +376,35 @@ impl Handler {
     }
 
     /// Removes one character, or all characters of a user, from the network.
+    /// The zKillBot filter for the corporations of the network and the blue contacts.
+    async fn zkill(&self, http: &Http, home: Home) -> Result<EditInteractionResponse> {
+        let reply = EditInteractionResponse::new();
+        let members = channel_members(http, home.guild_id, home.channel_id).await?;
+        let ids: Vec<i64> = self
+            .app
+            .store
+            .characters()
+            .await?
+            .iter()
+            .filter(|c| !c.unlink_requested && members.contains(&c.discord_user_id))
+            .map(|c| c.character_id)
+            .collect();
+        let affiliations = self.app.esi.affiliations(&ids).await?;
+        let blues = self.app.store.blue_contacts().await?;
+        let Some(filter) = zkill::filter(&affiliations, &blues) else {
+            return Ok(reply.content("There is nothing to watch yet: the network has no characters in a player corporation."));
+        };
+        if filter.len() > zkill::FILTER_LIMIT {
+            return Ok(reply.content(format!(
+                "The filter is {} characters long, more than zKillBot can take in one message.",
+                filter.len()
+            )));
+        }
+        Ok(reply.content(format!(
+            "Paste this into `/zkillbot subscribe` in the channel zKillBot posts to. It replaces the advanced filter of that channel.\n```\nadvanced:{filter}\n```"
+        )))
+    }
+
     async fn kick(&self, command: &CommandInteraction) -> Result<EditInteractionResponse> {
         let reply = EditInteractionResponse::new();
         let store = &self.app.store;
@@ -779,6 +810,10 @@ impl EventHandler for Handler {
                             .set_autocomplete(true),
                         ),
                 )
+                .add_option(sub(
+                    "zkill",
+                    "Print a zKillBot filter for the corporations of the network",
+                ))
                 .add_option(
                     sub(
                         "kick",
