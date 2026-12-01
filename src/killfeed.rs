@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use reqwest::StatusCode;
 use reqwest::header::RETRY_AFTER;
 use serde::Deserialize;
-use serenity::all::{ChannelId, CreateEmbed, CreateMessage, Http, Timestamp};
+use serenity::all::{ChannelId, CreateEmbed, CreateEmbedAuthor, CreateMessage, Http, Timestamp};
 use tracing::{debug, info, warn};
 
 use crate::app::App;
@@ -40,6 +40,9 @@ const THROTTLE_AT_MOST: Duration = Duration::from_secs(60 * 60);
 /// zKillboard also sends killmails it only learned about later. Older ones
 /// than this are not news anymore.
 const MAX_AGE_SECS: i64 = 24 * 60 * 60;
+
+/// How many systems are remembered with their region.
+const REGIONS: usize = 2000;
 
 /// How many killmail ids are remembered to not post one twice.
 const SEEN: usize = 500;
@@ -80,6 +83,7 @@ pub struct Victim {
 pub struct Attacker {
     pub character_id: Option<i64>,
     pub corporation_id: Option<i64>,
+    pub alliance_id: Option<i64>,
     pub faction_id: Option<i64>,
     pub ship_type_id: Option<i64>,
     #[serde(default)]
@@ -143,6 +147,7 @@ impl Killmail {
         .collect();
         if let Some(attacker) = self.final_blow() {
             ids.extend(attacker.who());
+            ids.extend(attacker.group());
             ids.extend(attacker.ship_type_id);
         }
         ids.extend(self.pilots(network).filter_map(|pilot| pilot.character_id));
@@ -157,13 +162,40 @@ impl Attacker {
             .or(self.corporation_id)
             .or(self.faction_id)
     }
+
+    /// The alliance, or the corporation of a character without one.
+    fn group(&self) -> Option<i64> {
+        self.alliance_id
+            .or(self.corporation_id.filter(|_| self.character_id.is_some()))
+    }
+}
+
+/// The class of a wormhole system, told by the number of its region.
+fn wormhole_class(region_id: i64) -> Option<u8> {
+    match region_id {
+        11_000_001..=11_000_003 => Some(1),
+        11_000_004..=11_000_008 => Some(2),
+        11_000_009..=11_000_015 => Some(3),
+        11_000_016..=11_000_023 => Some(4),
+        11_000_024..=11_000_029 => Some(5),
+        11_000_030 => Some(6),
+        _ => None,
+    }
+}
+
+/// A name in bold that leads to the character's zKillboard page.
+fn character_link(id: i64, name: &str) -> String {
+    format!("**[{name}](https://zkillboard.com/character/{id}/)**")
 }
 
 /// The text of a post, apart from Discord's embed type so it can be tested.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Post {
     pub outcome: Outcome,
+    /// The victim, shown above the title.
+    pub author: String,
     pub title: String,
+    pub description: String,
     pub fields: Vec<(&'static str, String)>,
 }
 
@@ -172,6 +204,7 @@ impl Post {
         item: &Item,
         outcome: Outcome,
         network: &HashSet<i64>,
+        region: Option<i64>,
         names: &HashMap<i64, String>,
     ) -> Self {
         let name = |id: Option<i64>| {
@@ -181,31 +214,63 @@ impl Post {
         let killmail = &item.esi;
         let victim = &killmail.victim;
 
-        let word = match outcome {
-            Outcome::Kill => "Kill",
-            Outcome::Loss => "Loss",
-        };
-        let title = format!(
-            "{word}: {} in {}",
-            name(victim.ship_type_id),
-            name(Some(killmail.solar_system_id))
-        );
+        let author = name(victim.character_id.or(victim.corporation_id)).to_owned();
+        let ship = name(victim.ship_type_id);
+        let title = format!("{author}'s {ship}");
 
-        let group = name(victim.alliance_id.or(victim.corporation_id));
-        let victim_text = match victim.character_id {
-            Some(id) => format!("{}\n{group}", name(Some(id))),
-            None => group.to_owned(),
+        let system = name(Some(killmail.solar_system_id));
+        let class = region
+            .and_then(wormhole_class)
+            .map(|class| format!(" (C{class})"))
+            .unwrap_or_default();
+        let value = format!("{} ISK", isk(item.zkb.total_value));
+
+        let mut description = match victim.character_id {
+            Some(id) => format!(
+                "{} (*{}*)",
+                character_link(id, &author),
+                name(victim.alliance_id.or(victim.corporation_id))
+            ),
+            None => match victim.alliance_id {
+                Some(alliance) => format!("**{author}** (*{}*)", name(Some(alliance))),
+                None => format!("**{author}**"),
+            },
         };
-        let mut fields = vec![("Victim", victim_text)];
+        description.push_str(&format!(" lost their **{ship}** in **{system}**{class}"));
+        if region.is_some() {
+            description.push_str(&format!(" (*{}*)", name(region)));
+        }
+        description.push('.');
 
         if let Some(attacker) = killmail.final_blow() {
-            let text = match attacker.ship_type_id {
-                Some(ship) => format!("{}\n{}", name(attacker.who()), name(Some(ship))),
-                None => name(attacker.who()).to_owned(),
-            };
-            fields.push(("Final blow", text));
+            description.push_str(" Final Blow by ");
+            description.push_str(&match attacker.character_id {
+                Some(id) => character_link(id, name(Some(id))),
+                None => format!("**{}**", name(attacker.who())),
+            });
+            if let Some(group) = attacker.group() {
+                description.push_str(&format!(" (*{}*)", name(Some(group))));
+            }
+            let others = killmail.attackers.len().saturating_sub(1);
+            if others == 0 {
+                description.push_str(", solo,");
+            }
+            if let Some(ship) = attacker.ship_type_id {
+                description.push_str(&format!(" in their **{}**", name(Some(ship))));
+            }
+            match others {
+                0 => {}
+                1 => description.push_str(" along with 1 other pilot"),
+                _ => description.push_str(&format!(" along with {others} other pilots")),
+            }
+            description.push('.');
         }
-        fields.push(("Value", format!("{} ISK", isk(item.zkb.total_value))));
+        description.push_str(&format!(" Total Value: {value}"));
+
+        let mut fields = vec![
+            ("Killmail Value", value),
+            ("System", format!("{system}{class}")),
+        ];
 
         let mut pilots: Vec<&Attacker> = killmail.pilots(network).collect();
         if !pilots.is_empty() {
@@ -233,15 +298,32 @@ impl Post {
 
         Self {
             outcome,
+            author,
             title,
+            description,
             fields,
         }
     }
 
     fn embed(&self, item: &Item) -> CreateEmbed {
+        let victim = &item.esi.victim;
+        let mut author = CreateEmbedAuthor::new(&self.author);
+        if let Some(id) = victim.character_id {
+            author = author
+                .icon_url(format!(
+                    "https://images.evetech.net/characters/{id}/portrait?size=64"
+                ))
+                .url(format!("https://zkillboard.com/character/{id}/"));
+        } else if let Some(id) = victim.corporation_id {
+            author = author.icon_url(format!(
+                "https://images.evetech.net/corporations/{id}/logo?size=64"
+            ));
+        }
         let mut embed = CreateEmbed::new()
+            .author(author)
             .title(&self.title)
             .url(format!("https://zkillboard.com/kill/{}/", item.killmail_id))
+            .description(&self.description)
             .color(match self.outcome {
                 Outcome::Kill => GREEN,
                 Outcome::Loss => RED,
@@ -249,9 +331,9 @@ impl Post {
             .fields(
                 self.fields
                     .iter()
-                    .map(|(label, text)| (*label, text.as_str(), true)),
+                    .map(|(label, text)| (*label, text.as_str(), *label != "Ours")),
             );
-        if let Some(ship) = item.esi.victim.ship_type_id {
+        if let Some(ship) = victim.ship_type_id {
             embed = embed.thumbnail(format!(
                 "https://images.evetech.net/types/{ship}/icon?size=64"
             ));
@@ -263,17 +345,24 @@ impl Post {
     }
 }
 
-/// An ISK value the short way: 1.25b, 340.5m, 12k.
+/// An ISK value in full, with the cents only when there are any:
+/// 79,990,709.97, 2,158,754,336.4, 10,000.
 fn isk(value: f64) -> String {
-    if value >= 1e12 {
-        format!("{:.2}t", value / 1e12)
-    } else if value >= 1e9 {
-        format!("{:.2}b", value / 1e9)
-    } else if value >= 1e6 {
-        format!("{:.1}m", value / 1e6)
-    } else {
-        format!("{:.0}k", value / 1e3)
+    let text = format!("{:.2}", value.max(0.0));
+    let (whole, cents) = text.split_once('.').unwrap_or((&text, ""));
+    let mut grouped = String::with_capacity(text.len() + whole.len() / 3);
+    for (index, digit) in whole.chars().enumerate() {
+        if index > 0 && (whole.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
     }
+    let cents = cents.trim_end_matches('0');
+    if !cents.is_empty() {
+        grouped.push('.');
+        grouped.push_str(cents);
+    }
+    grouped
 }
 
 /// The wait after the `nth` 429 in a row, counted from 1.
@@ -298,6 +387,8 @@ pub struct Feed {
     http: reqwest::Client,
     /// Killmails handled lately, oldest first.
     seen: VecDeque<i64>,
+    /// The region of each system asked for so far.
+    regions: HashMap<i64, i64>,
 }
 
 impl Feed {
@@ -307,6 +398,7 @@ impl Feed {
             discord,
             http,
             seen: VecDeque::with_capacity(SEEN),
+            regions: HashMap::new(),
         }
     }
 
@@ -446,6 +538,27 @@ impl Feed {
         }
     }
 
+    /// The region of a system, or `None` if ESI does not say. The post then
+    /// goes out without it.
+    async fn region(&mut self, system_id: i64) -> Option<i64> {
+        if let Some(region) = self.regions.get(&system_id) {
+            return Some(*region);
+        }
+        match self.app.esi.region_of(system_id).await {
+            Ok(region) => {
+                if self.regions.len() >= REGIONS {
+                    self.regions.clear();
+                }
+                self.regions.insert(system_id, region);
+                Some(region)
+            }
+            Err(error) => {
+                warn!("kill feed: no region for system {system_id}: {error}");
+                None
+            }
+        }
+    }
+
     /// Posts the killmail if it is news about the network.
     async fn handle(&mut self, channel: ChannelId, network: &HashSet<i64>, item: &Item) {
         let Some(outcome) = item.esi.outcome(network) else {
@@ -466,7 +579,9 @@ impl Feed {
             return;
         }
 
-        let ids = item.esi.named_ids(network);
+        let region = self.region(item.esi.solar_system_id).await;
+        let mut ids = item.esi.named_ids(network);
+        ids.extend(region);
         let names = self.app.esi.names(&ids).await.unwrap_or_else(|error| {
             warn!(
                 "kill feed: no names for killmail {}: {error}",
@@ -474,7 +589,7 @@ impl Feed {
             );
             HashMap::new()
         });
-        let post = Post::new(item, outcome, network, &names);
+        let post = Post::new(item, outcome, network, region, &names);
         let message = CreateMessage::new().embed(post.embed(item));
         match channel.send_message(&self.discord, message).await {
             Ok(_) => info!("kill feed: posted killmail {}", item.killmail_id),
@@ -495,6 +610,8 @@ mod tests {
 
     const VICTIM: i64 = 2_112_045_309;
     const KILLER: i64 = 819_397_050;
+    const REGION: i64 = 10_000_002;
+    const WORMHOLE_REGION: i64 = 11_000_007;
 
     fn item() -> Item {
         serde_json::from_str(ITEM).expect("the sample item parses")
@@ -513,6 +630,10 @@ mod tests {
             (30_004_504, "Jita"),
             (KILLER, "Killer Pilot"),
             (24_690, "Hyperion"),
+            (1_150_722_203, "Killer Corp"),
+            (99_015_045, "Killer Alliance"),
+            (REGION, "The Forge"),
+            (WORMHOLE_REGION, "B-R00007"),
         ]
         .into_iter()
         .map(|(id, name)| (id, name.to_owned()))
@@ -543,23 +664,31 @@ mod tests {
         assert_eq!(
             ids,
             [
-                670, 24_690, 30_004_504, 98_280_176, 99_014_695, KILLER, VICTIM
+                670, 24_690, 30_004_504, 98_280_176, 99_014_695, 99_015_045, KILLER, VICTIM
             ]
         );
     }
 
     #[test]
-    fn kill_names_our_pilots() {
+    fn kill_reads_like_a_sentence() {
         let item = item();
         let network = network(&[KILLER]);
-        let post = Post::new(&item, Outcome::Kill, &network, &names());
-        assert_eq!(post.title, "Kill: Capsule in Jita");
+        let post = Post::new(&item, Outcome::Kill, &network, Some(REGION), &names());
+        assert_eq!(post.author, "Victim Pilot");
+        assert_eq!(post.title, "Victim Pilot's Capsule");
+        assert_eq!(
+            post.description,
+            "**[Victim Pilot](https://zkillboard.com/character/2112045309/)** \
+             (*Victim Alliance*) lost their **Capsule** in **Jita** (*The Forge*). \
+             Final Blow by **[Killer Pilot](https://zkillboard.com/character/819397050/)** \
+             (*Killer Alliance*) in their **Hyperion** along with 1 other pilot. \
+             Total Value: 1,250,000,000 ISK"
+        );
         assert_eq!(
             post.fields,
             [
-                ("Victim", "Victim Pilot\nVictim Alliance".to_owned()),
-                ("Final blow", "Killer Pilot\nHyperion".to_owned()),
-                ("Value", "1.25b ISK".to_owned()),
+                ("Killmail Value", "1,250,000,000 ISK".to_owned()),
+                ("System", "Jita".to_owned()),
                 ("Ours", "Killer Pilot (1 of 2 involved)".to_owned()),
             ]
         );
@@ -569,16 +698,56 @@ mod tests {
     fn loss_has_no_pilots_of_ours() {
         let item = item();
         let network = network(&[VICTIM]);
-        let post = Post::new(&item, Outcome::Loss, &network, &names());
-        assert_eq!(post.title, "Loss: Capsule in Jita");
-        assert_eq!(post.fields.len(), 3);
+        let post = Post::new(&item, Outcome::Loss, &network, Some(REGION), &names());
+        assert_eq!(post.fields.len(), 2);
+    }
+
+    #[test]
+    fn wormhole_systems_show_their_class() {
+        let item = item();
+        let network = network(&[VICTIM]);
+        let post = Post::new(
+            &item,
+            Outcome::Loss,
+            &network,
+            Some(WORMHOLE_REGION),
+            &names(),
+        );
+        assert!(
+            post.description.contains("in **Jita** (C2) (*B-R00007*)."),
+            "{}",
+            post.description
+        );
+        assert_eq!(post.fields[1], ("System", "Jita (C2)".to_owned()));
+    }
+
+    #[test]
+    fn solo_kill_says_so() {
+        let mut item = item();
+        item.esi.attackers.truncate(1);
+        let post = Post::new(&item, Outcome::Loss, &network(&[VICTIM]), None, &names());
+        assert!(
+            post.description.contains(
+                "lost their **Capsule** in **Jita**. Final Blow by \
+                 **[Killer Pilot](https://zkillboard.com/character/819397050/)** \
+                 (*Killer Alliance*), solo, in their **Hyperion**. Total"
+            ),
+            "{}",
+            post.description
+        );
     }
 
     #[test]
     fn missing_names_do_not_break_the_post() {
         let item = item();
-        let post = Post::new(&item, Outcome::Loss, &network(&[VICTIM]), &HashMap::new());
-        assert_eq!(post.title, "Loss: Unknown in Unknown");
+        let post = Post::new(
+            &item,
+            Outcome::Loss,
+            &network(&[VICTIM]),
+            None,
+            &HashMap::new(),
+        );
+        assert_eq!(post.title, "Unknown's Unknown");
     }
 
     #[test]
@@ -590,6 +759,7 @@ mod tests {
             .map(|&id| Attacker {
                 character_id: Some(id),
                 corporation_id: None,
+                alliance_id: None,
                 faction_id: None,
                 ship_type_id: None,
                 damage_done: id,
@@ -597,7 +767,7 @@ mod tests {
             })
             .collect();
         let names: HashMap<i64, String> = ours.iter().map(|&id| (id, format!("P{id}"))).collect();
-        let post = Post::new(&item, Outcome::Kill, &network(&ours), &names);
+        let post = Post::new(&item, Outcome::Kill, &network(&ours), None, &names);
         assert_eq!(
             post.fields.last(),
             Some(&(
@@ -608,11 +778,12 @@ mod tests {
     }
 
     #[test]
-    fn isk_is_short() {
-        assert_eq!(isk(2.5e12), "2.50t");
-        assert_eq!(isk(1.25e9), "1.25b");
-        assert_eq!(isk(340.46e6), "340.5m");
-        assert_eq!(isk(12_400.0), "12k");
+    fn isk_is_written_in_full() {
+        assert_eq!(isk(79_990_709.97), "79,990,709.97");
+        assert_eq!(isk(2_158_754_336.4), "2,158,754,336.4");
+        assert_eq!(isk(10_000.0), "10,000");
+        assert_eq!(isk(999.0), "999");
+        assert_eq!(isk(0.0), "0");
     }
 
     #[test]

@@ -205,6 +205,24 @@ impl Esi {
         Ok(names)
     }
 
+    /// The region a solar system lies in. Public, needs no token.
+    pub async fn region_of(&self, system_id: i64) -> Result<i64, EsiError> {
+        #[derive(Deserialize)]
+        struct System {
+            constellation_id: i64,
+        }
+        #[derive(Deserialize)]
+        struct Constellation {
+            region_id: i64,
+        }
+        let path = format!("/universe/systems/{system_id}");
+        let system: System = send(self.request(Method::GET, &path)).await?.json().await?;
+        let path = format!("/universe/constellations/{}", system.constellation_id);
+        let constellation: Constellation =
+            send(self.request(Method::GET, &path)).await?.json().await?;
+        Ok(constellation.region_id)
+    }
+
     /// Finds a character by its exact name and returns its id and the name
     /// as EVE spells it. Public, needs no token.
     pub async fn character_by_name(&self, name: &str) -> Result<Option<(i64, String)>, EsiError> {
