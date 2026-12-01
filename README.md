@@ -20,6 +20,7 @@ The slash commands do the same and more. They answer privately and work in any c
 - `/standings-admin whois user:<user>` or `/standings-admin whois character:<name>` shows all characters of a user, found directly or through any one of their characters.
 - `/standings-admin add user:<user> character:<name>` adds a character by its exact name for a member who cannot log in with it. The rest of the network sets it blue, but the bot cannot set contacts on that character, so its owner has to do that side by hand. A normal login later replaces it.
 - `/standings-admin blue name:<name>` makes every character in the network set a corporation or alliance blue, by its exact name. If a corporation and an alliance share the name, the alliance is used. `/standings-admin blue` without a name lists them, and `/standings-admin unblue name:<name>` removes one again. This only works one way: they have to set you blue themselves.
+- `/standings-admin killfeed` posts the kills and losses of the network's characters in the channel you run it in, kills in green and losses in red. Running it in another channel moves the feed there, and `/standings-admin killfeed off:True` stops it.
 - `/standings-admin zkill` prints a [zKillBot](https://zkillboard.github.io/zkillbot/) filter to paste into `/zkillbot subscribe`. It matches the killmails of every character in the network. A long filter comes as a text file.
 - `/standings-admin kick character:<name>` removes one character and `/standings-admin kick user:<user>` removes all of a user's characters. The owner can link them again with `/standings auth`, so to keep someone out, take away their access to the channel.
 - `/standings access` shows which characters of the network are not on the tracked access list yet.
@@ -34,6 +35,14 @@ The bot can check the network against one in-game access list, for example the o
 3. From then on the pinned status message and `/standings access` show what has to change on the list: characters of the network that are missing, sorted by name with their Discord account, and characters that are on the list by name but not in the network.
 
 A character counts as on the list only if it has an entry of its own. One that gets in through its corporation or alliance loses access the moment it leaves, so it is reported as missing, marked "corp only" or "alliance only". A blocked character, corporation or alliance is marked "blocked".
+
+## Kill feed
+
+After `/standings-admin killfeed` the bot reads zKillboard's live feed (R2Z2) and posts every killmail a character of the network is on: as a loss if the victim is in the network, as a kill if only attackers are. The list of characters follows the network, so there is nothing to keep up to date. The bot needs View Channel, Send Messages and Embed Links in that channel.
+
+After a restart the feed goes on where it stopped, as long as that is less than a day ago. Killmails older than 24 hours are not posted. While the feed is off the bot does not read R2Z2.
+
+R2Z2 limits requests per IP address. If several services on one address read it, put a caching proxy in front and point `R2Z2_URL` at it.
 
 ## Setup
 
@@ -69,6 +78,7 @@ A character counts as on the list only if it has an entry of its own. One that g
 | `STANDING` | no | Standing to set, default `6.7` |
 | `BIND_ADDR` | no | Default `0.0.0.0:8080` |
 | `DATABASE_PATH` | no | Default `/data/standing-bot.db` in the image |
+| `R2Z2_URL` | no | Base URL of zKillboard's killmail feed, default `https://r2z2.zkillboard.com/ephemeral` |
 
 ### Plain Docker
 

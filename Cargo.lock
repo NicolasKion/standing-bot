@@ -2059,6 +2059,7 @@ dependencies = [
  "rand 0.10.4",
  "reqwest 0.13.5",
  "serde",
+ "serde_json",
  "serenity",
  "sqlx",
  "thiserror 2.0.21",

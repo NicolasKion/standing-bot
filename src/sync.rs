@@ -120,6 +120,7 @@ impl Syncer {
             .filter(|c| !c.unlink_requested && members.contains(&c.discord_user_id))
             .map(|c| c.character_id)
             .collect();
+        self.app.set_network(network.clone());
 
         for character in &characters {
             let id = character.character_id;

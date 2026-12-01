@@ -1,10 +1,10 @@
 //! State shared by the Discord bot, the web server and the sync task.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serenity::model::id::UserId;
+use serenity::model::id::{ChannelId, UserId};
 use tokio::sync::Notify;
 use tracing::warn;
 
@@ -43,12 +43,23 @@ pub struct App {
     logins: Mutex<HashMap<String, PendingLogin>>,
     access_report: Mutex<Option<Report>>,
     home: Mutex<Option<Home>>,
+    /// Where kills and losses are posted, if the feed is on.
+    feed_channel: Mutex<Option<ChannelId>>,
+    /// The characters of the network as of the last sync.
+    network: Mutex<Option<Arc<HashSet<i64>>>>,
     /// Access list names each user saw last, for autocomplete.
     list_names: Mutex<HashMap<UserId, Vec<String>>>,
 }
 
 impl App {
-    pub fn new(config: Config, store: Store, sso: Sso, esi: Esi, home: Option<Home>) -> Self {
+    pub fn new(
+        config: Config,
+        store: Store,
+        sso: Sso,
+        esi: Esi,
+        home: Option<Home>,
+        feed_channel: Option<ChannelId>,
+    ) -> Self {
         Self {
             config,
             store,
@@ -58,6 +69,8 @@ impl App {
             logins: Mutex::new(HashMap::new()),
             access_report: Mutex::new(None),
             home: Mutex::new(home),
+            feed_channel: Mutex::new(feed_channel),
+            network: Mutex::new(None),
             list_names: Mutex::new(HashMap::new()),
         }
     }
@@ -69,6 +82,29 @@ impl App {
 
     pub fn set_home(&self, home: Home) {
         *self.home.lock().expect("home lock poisoned") = Some(home);
+    }
+
+    pub fn feed_channel(&self) -> Option<ChannelId> {
+        *self
+            .feed_channel
+            .lock()
+            .expect("feed channel lock poisoned")
+    }
+
+    pub fn set_feed_channel(&self, channel: Option<ChannelId>) {
+        *self
+            .feed_channel
+            .lock()
+            .expect("feed channel lock poisoned") = channel;
+    }
+
+    /// The characters of the network, once the first sync has run.
+    pub fn network(&self) -> Option<Arc<HashSet<i64>>> {
+        self.network.lock().expect("network lock poisoned").clone()
+    }
+
+    pub fn set_network(&self, network: HashSet<i64>) {
+        *self.network.lock().expect("network lock poisoned") = Some(Arc::new(network));
     }
 
     /// Asks ESI for the access lists the user's characters are manager or

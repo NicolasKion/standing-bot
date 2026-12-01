@@ -6,6 +6,7 @@ mod app;
 mod config;
 mod discord;
 mod esi;
+mod killfeed;
 mod sso;
 mod status;
 mod store;
@@ -26,6 +27,7 @@ use tracing::info;
 use crate::app::App;
 use crate::config::Config;
 use crate::esi::Esi;
+use crate::killfeed::Feed;
 use crate::sso::Sso;
 use crate::store::Store;
 use crate::sync::Syncer;
@@ -55,7 +57,9 @@ async fn main() -> Result<()> {
     if home.is_none() {
         info!("not set up yet: a server admin has to run /standings-admin setup in the channel");
     }
-    let app = Arc::new(App::new(config, store, sso, Esi::new(http), home));
+    let feed_channel = store.feed_channel().await?;
+    let esi = Esi::new(http.clone());
+    let app = Arc::new(App::new(config, store, sso, esi, home, feed_channel));
 
     let listener = TcpListener::bind(app.config.bind_addr)
         .await
@@ -70,12 +74,14 @@ async fn main() -> Result<()> {
         .context("creating the Discord client")?;
 
     let syncer = Syncer::new(Arc::clone(&app), Arc::clone(&client.http));
+    let feed = Feed::new(Arc::clone(&app), Arc::clone(&client.http), http);
 
     let mut terminate = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
     tokio::select! {
         result = client.start() => result.context("Discord connection ended")?,
         result = axum::serve(listener, router) => result.context("web server ended")?,
         () = syncer.run() => {}
+        () = feed.run() => {}
         _ = tokio::signal::ctrl_c() => info!("shutting down"),
         _ = terminate.recv() => info!("shutting down"),
     }

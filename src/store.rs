@@ -213,6 +213,36 @@ impl Store {
         self.set_setting("status_message_id", "0").await
     }
 
+    /// The channel kills and losses are posted in, if the feed is on.
+    pub async fn feed_channel(&self) -> Result<Option<ChannelId>> {
+        let id = self.setting("feed_channel_id").await?;
+        Ok(id
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|&id| id != 0)
+            .map(ChannelId::new))
+    }
+
+    /// Sets the feed channel, or turns the feed off with `None`. Either way
+    /// the feed starts over at the present.
+    pub async fn set_feed_channel(&self, channel: Option<ChannelId>) -> Result<()> {
+        let id = channel.map_or(0, ChannelId::get);
+        self.set_setting("feed_channel_id", &id.to_string()).await?;
+        self.set_setting("feed_sequence", "0").await
+    }
+
+    /// The last file of the killmail feed that was handled.
+    pub async fn feed_sequence(&self) -> Result<Option<i64>> {
+        let sequence = self.setting("feed_sequence").await?;
+        Ok(sequence
+            .and_then(|sequence| sequence.parse().ok())
+            .filter(|&sequence| sequence != 0))
+    }
+
+    pub async fn set_feed_sequence(&self, sequence: i64) -> Result<()> {
+        self.set_setting("feed_sequence", &sequence.to_string())
+            .await
+    }
+
     /// Adds a character without an EVE login. Returns false if the character
     /// is already linked.
     pub async fn add_manual_character(

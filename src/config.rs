@@ -19,6 +19,8 @@ pub struct Config {
     pub standing: f64,
     /// Contact shown to CCP in the ESI user agent.
     pub contact: String,
+    /// Base URL of zKillboard's killmail feed, without a trailing slash.
+    pub r2z2_url: String,
 }
 
 impl Config {
@@ -37,6 +39,11 @@ impl Config {
             database_path: parsed_or("DATABASE_PATH", PathBuf::from("standing-bot.db"))?,
             standing,
             contact: required("CONTACT")?,
+            r2z2_url: optional("R2Z2_URL")
+                .unwrap_or_else(|| "https://r2z2.zkillboard.com/ephemeral".to_owned())
+                .trim()
+                .trim_end_matches('/')
+                .to_owned(),
         })
     }
 

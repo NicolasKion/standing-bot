@@ -10,9 +10,9 @@ use serenity::all::{
     CommandOptionType, ComponentInteraction, ComponentInteractionDataKind, Context,
     CreateActionRow, CreateAttachment, CreateAutocompleteResponse, CreateButton, CreateCommand,
     CreateCommandOption, CreateInteractionResponse, CreateInteractionResponseMessage,
-    CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, EditInteractionResponse,
-    EventHandler, GuildChannel, GuildId, GuildMemberUpdateEvent, Http, Interaction, Member,
-    Permissions, Ready, Role, RoleId, User, UserId,
+    CreateMessage, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption,
+    EditInteractionResponse, EventHandler, GuildChannel, GuildId, GuildMemberUpdateEvent, Http,
+    Interaction, Member, Permissions, Ready, Role, RoleId, User, UserId,
 };
 use serenity::async_trait;
 use tracing::{error, info, warn};
@@ -104,7 +104,10 @@ impl Handler {
             ));
         };
         // Admin commands work in any channel of the server.
-        if matches!(name, "whois" | "kick" | "add" | "blue" | "unblue" | "zkill") {
+        if matches!(
+            name,
+            "whois" | "kick" | "add" | "blue" | "unblue" | "zkill" | "killfeed"
+        ) {
             if command.guild_id != Some(home.guild_id) || !may_manage(command) {
                 return Ok(reply.content("Only members who can manage the server can run this."));
             }
@@ -114,6 +117,7 @@ impl Handler {
                 "blue" => self.blue(command).await,
                 "unblue" => self.unblue(command).await,
                 "zkill" => self.zkill(http, home).await,
+                "killfeed" => self.killfeed(http, command).await,
                 _ => self.kick(command).await,
             };
         }
@@ -379,6 +383,42 @@ impl Handler {
     }
 
     /// Removes one character, or all characters of a user, from the network.
+    /// Posts the network's kills and losses in the channel the command ran
+    /// in, or stops posting them.
+    async fn killfeed(
+        &self,
+        http: &Http,
+        command: &CommandInteraction,
+    ) -> Result<EditInteractionResponse> {
+        let reply = EditInteractionResponse::new();
+        let off = option(command, "off")
+            .and_then(CommandDataOptionValue::as_bool)
+            .unwrap_or(false);
+        if off {
+            self.app.store.set_feed_channel(None).await?;
+            self.app.set_feed_channel(None);
+            info!("{} turned the kill feed off", command.user.id);
+            return Ok(reply.content("Kills and losses are no longer posted."));
+        }
+
+        let channel = command.channel_id;
+        let hello = CreateMessage::new().content(
+            "Kills and losses of the network's characters show up here: kills in green, losses in red.",
+        );
+        if let Err(error) = channel.send_message(http, hello).await {
+            warn!("kill feed cannot post in {channel}: {error}");
+            return Ok(reply.content(
+                "I cannot post in this channel. Give me View Channel, Send Messages and Embed Links here, then run `/standings-admin killfeed` again.",
+            ));
+        }
+        self.app.store.set_feed_channel(Some(channel)).await?;
+        self.app.set_feed_channel(Some(channel));
+        info!("{} set the kill feed to {channel}", command.user.id);
+        Ok(reply.content(
+            "Done. Kills and losses of the network's characters are posted in this channel from now on. `/standings-admin killfeed off:True` stops it.",
+        ))
+    }
+
     /// The zKillBot filter for the characters of the network. A long one comes
     /// as a file, since it does not fit into a message.
     async fn zkill(&self, http: &Http, home: Home) -> Result<EditInteractionResponse> {
@@ -819,6 +859,17 @@ impl EventHandler for Handler {
                             .required(true)
                             .set_autocomplete(true),
                         ),
+                )
+                .add_option(
+                    sub(
+                        "killfeed",
+                        "Post the network's kills and losses in this channel",
+                    )
+                    .add_sub_option(CreateCommandOption::new(
+                        CommandOptionType::Boolean,
+                        "off",
+                        "Stop posting kills and losses",
+                    )),
                 )
                 .add_option(sub(
                     "zkill",
