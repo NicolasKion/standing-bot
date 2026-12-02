@@ -205,6 +205,17 @@ impl Esi {
         Ok(names)
     }
 
+    /// The name of one character. Public, needs no token.
+    pub async fn character_name(&self, character_id: i64) -> Result<String, EsiError> {
+        #[derive(Deserialize)]
+        struct Character {
+            name: String,
+        }
+        let path = format!("/characters/{character_id}");
+        let character: Character = send(self.request(Method::GET, &path)).await?.json().await?;
+        Ok(character.name)
+    }
+
     /// The region a solar system lies in. Public, needs no token.
     pub async fn region_of(&self, system_id: i64) -> Result<i64, EsiError> {
         #[derive(Deserialize)]

@@ -16,6 +16,7 @@ use serenity::all::{ChannelId, CreateEmbed, CreateEmbedAuthor, CreateMessage, Ht
 use tracing::{debug, info, warn};
 
 use crate::app::App;
+use crate::esi::EsiError;
 
 /// Pause after a killmail. R2Z2 allows 15 requests a second per address, and
 /// other services on the same address read it too.
@@ -43,6 +44,9 @@ const MAX_AGE_SECS: i64 = 24 * 60 * 60;
 
 /// How many systems are remembered with their region.
 const REGIONS: usize = 2000;
+
+/// How many names are remembered.
+const NAMES: usize = 5000;
 
 /// How many killmail ids are remembered to not post one twice.
 const SEEN: usize = 500;
@@ -389,6 +393,8 @@ pub struct Feed {
     seen: VecDeque<i64>,
     /// The region of each system asked for so far.
     regions: HashMap<i64, i64>,
+    /// The name of each id asked for so far.
+    names: HashMap<i64, String>,
 }
 
 impl Feed {
@@ -399,6 +405,7 @@ impl Feed {
             http,
             seen: VecDeque::with_capacity(SEEN),
             regions: HashMap::new(),
+            names: HashMap::new(),
         }
     }
 
@@ -559,6 +566,51 @@ impl Feed {
         }
     }
 
+    /// The names of `ids`, as far as ESI knows them.
+    async fn names(&mut self, ids: &[i64]) -> HashMap<i64, String> {
+        let unknown: Vec<i64> = ids
+            .iter()
+            .copied()
+            .filter(|id| !self.names.contains_key(id))
+            .collect();
+        if !unknown.is_empty() {
+            if self.names.len() + unknown.len() > NAMES {
+                self.names.clear();
+            }
+            match self.app.esi.names(&unknown).await {
+                Ok(found) => self.names.extend(found),
+                Err(EsiError::Throttled { .. }) => warn!("kill feed: no names, ESI rate limit hit"),
+                // ESI refuses the whole list when it does not know one id.
+                Err(_) => self.names_one_by_one(&unknown).await,
+            }
+        }
+        ids.iter()
+            .filter_map(|id| Some((*id, self.names.get(id)?.clone())))
+            .collect()
+    }
+
+    /// Asks for each name on its own. The name lookup does not know some
+    /// characters that exist, those are read from the character itself.
+    async fn names_one_by_one(&mut self, ids: &[i64]) {
+        for &id in ids {
+            let name = match self.app.esi.names(&[id]).await {
+                Ok(mut found) => found.remove(&id),
+                Err(EsiError::Throttled { .. }) => return,
+                Err(_) => match self.app.esi.character_name(id).await {
+                    Ok(name) => Some(name),
+                    Err(EsiError::Throttled { .. }) => return,
+                    Err(error) => {
+                        warn!("kill feed: no name for {id}: {error}");
+                        None
+                    }
+                },
+            };
+            if let Some(name) = name {
+                self.names.insert(id, name);
+            }
+        }
+    }
+
     /// Posts the killmail if it is news about the network.
     async fn handle(&mut self, channel: ChannelId, network: &HashSet<i64>, item: &Item) {
         let Some(outcome) = item.esi.outcome(network) else {
@@ -582,13 +634,7 @@ impl Feed {
         let region = self.region(item.esi.solar_system_id).await;
         let mut ids = item.esi.named_ids(network);
         ids.extend(region);
-        let names = self.app.esi.names(&ids).await.unwrap_or_else(|error| {
-            warn!(
-                "kill feed: no names for killmail {}: {error}",
-                item.killmail_id
-            );
-            HashMap::new()
-        });
+        let names = self.names(&ids).await;
         let post = Post::new(item, outcome, network, region, &names);
         let message = CreateMessage::new().embed(post.embed(item));
         match channel.send_message(&self.discord, message).await {
