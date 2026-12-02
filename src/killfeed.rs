@@ -45,9 +45,6 @@ const MAX_AGE_SECS: i64 = 24 * 60 * 60;
 /// How many systems are remembered with their region.
 const REGIONS: usize = 2000;
 
-/// How many names are remembered.
-const NAMES: usize = 5000;
-
 /// How many killmail ids are remembered to not post one twice.
 const SEEN: usize = 500;
 
@@ -393,8 +390,6 @@ pub struct Feed {
     seen: VecDeque<i64>,
     /// The region of each system asked for so far.
     regions: HashMap<i64, i64>,
-    /// The name of each id asked for so far.
-    names: HashMap<i64, String>,
 }
 
 impl Feed {
@@ -405,7 +400,6 @@ impl Feed {
             http,
             seen: VecDeque::with_capacity(SEEN),
             regions: HashMap::new(),
-            names: HashMap::new(),
         }
     }
 
@@ -566,49 +560,56 @@ impl Feed {
         }
     }
 
-    /// The names of `ids`, as far as ESI knows them.
-    async fn names(&mut self, ids: &[i64]) -> HashMap<i64, String> {
+    /// The names of `ids`, as far as the database or ESI knows them.
+    async fn names(&self, ids: &[i64]) -> HashMap<i64, String> {
+        let mut names = self.app.store.names(ids).await.unwrap_or_else(|error| {
+            warn!("kill feed: could not read stored names: {error:#}");
+            HashMap::new()
+        });
         let unknown: Vec<i64> = ids
             .iter()
             .copied()
-            .filter(|id| !self.names.contains_key(id))
+            .filter(|id| !names.contains_key(id))
             .collect();
-        if !unknown.is_empty() {
-            if self.names.len() + unknown.len() > NAMES {
-                self.names.clear();
-            }
-            match self.app.esi.names(&unknown).await {
-                Ok(found) => self.names.extend(found),
-                Err(EsiError::Throttled { .. }) => warn!("kill feed: no names, ESI rate limit hit"),
-                // ESI refuses the whole list when it does not know one id.
-                Err(_) => self.names_one_by_one(&unknown).await,
-            }
+        if unknown.is_empty() {
+            return names;
         }
-        ids.iter()
-            .filter_map(|id| Some((*id, self.names.get(id)?.clone())))
-            .collect()
+        let found = match self.app.esi.names(&unknown).await {
+            Ok(found) => found,
+            Err(EsiError::Throttled { .. }) => {
+                warn!("kill feed: no names, ESI rate limit hit");
+                return names;
+            }
+            // ESI refuses the whole list when it does not know one id.
+            Err(_) => self.names_one_by_one(&unknown).await,
+        };
+        if let Err(error) = self.app.store.store_names(&found).await {
+            warn!("kill feed: could not store names: {error:#}");
+        }
+        names.extend(found);
+        names
     }
 
     /// Asks for each name on its own. The name lookup does not know some
     /// characters that exist, those are read from the character itself.
-    async fn names_one_by_one(&mut self, ids: &[i64]) {
+    async fn names_one_by_one(&self, ids: &[i64]) -> HashMap<i64, String> {
+        let mut names = HashMap::new();
         for &id in ids {
             let name = match self.app.esi.names(&[id]).await {
                 Ok(mut found) => found.remove(&id),
-                Err(EsiError::Throttled { .. }) => return,
+                Err(EsiError::Throttled { .. }) => break,
                 Err(_) => match self.app.esi.character_name(id).await {
                     Ok(name) => Some(name),
-                    Err(EsiError::Throttled { .. }) => return,
+                    Err(EsiError::Throttled { .. }) => break,
                     Err(error) => {
                         warn!("kill feed: no name for {id}: {error}");
                         None
                     }
                 },
             };
-            if let Some(name) = name {
-                self.names.insert(id, name);
-            }
+            names.extend(name.map(|name| (id, name)));
         }
+        names
     }
 
     /// Posts the killmail if it is news about the network.

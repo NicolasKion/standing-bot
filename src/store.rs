@@ -8,6 +8,9 @@ use serenity::model::id::{ChannelId, GuildId, UserId};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 
+/// How long a stored name is used before ESI is asked again.
+const NAME_KEPT_SECS: i64 = 30 * 24 * 60 * 60;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS characters (
     character_id     INTEGER PRIMARY KEY,
@@ -31,6 +34,11 @@ CREATE TABLE IF NOT EXISTS blue_contacts (
     contact_id INTEGER PRIMARY KEY,
     name       TEXT    NOT NULL,
     kind       TEXT    NOT NULL
+);
+CREATE TABLE IF NOT EXISTS names (
+    id        INTEGER PRIMARY KEY,
+    name      TEXT    NOT NULL,
+    stored_at INTEGER NOT NULL
 );
 ";
 
@@ -241,6 +249,38 @@ impl Store {
     pub async fn set_feed_sequence(&self, sequence: i64) -> Result<()> {
         self.set_setting("feed_sequence", &sequence.to_string())
             .await
+    }
+
+    /// The stored names of `ids`. Names stored longer ago than
+    /// [`NAME_KEPT_SECS`] are left out, so a renamed character is asked for again.
+    pub async fn names(&self, ids: &[i64]) -> Result<HashMap<i64, String>> {
+        let rows = sqlx::query(
+            "SELECT id, name FROM names
+             WHERE id IN (SELECT value FROM json_each(?))
+               AND stored_at > unixepoch() - ?",
+        )
+        .bind(serde_json::to_string(ids)?)
+        .bind(NAME_KEPT_SECS)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get("id")?, row.try_get("name")?)))
+            .collect()
+    }
+
+    pub async fn store_names(&self, names: &HashMap<i64, String>) -> Result<()> {
+        for (id, name) in names {
+            sqlx::query(
+                "INSERT INTO names (id, name, stored_at) VALUES (?, ?, unixepoch())
+                 ON CONFLICT (id) DO UPDATE
+                 SET name = excluded.name, stored_at = excluded.stored_at",
+            )
+            .bind(id)
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
     }
 
     /// Adds a character without an EVE login. Returns false if the character
@@ -461,5 +501,27 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stored_names_are_read_back_until_they_are_too_old() {
+        let path = std::env::temp_dir().join(format!("standing-bot-{}.db", std::process::id()));
+        let store = Store::open(&path).await.expect("database opens");
+        let names = HashMap::from([(1, "Old".to_owned()), (2, "Vexor".to_owned())]);
+        store.store_names(&names).await.expect("names are stored");
+        sqlx::query("UPDATE names SET stored_at = 0 WHERE id = 1")
+            .execute(&store.pool)
+            .await
+            .expect("row is aged");
+
+        let read = store.names(&[1, 2, 3]).await.expect("names are read");
+
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read, HashMap::from([(2, "Vexor".to_owned())]));
     }
 }
