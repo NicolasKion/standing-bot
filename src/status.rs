@@ -149,7 +149,7 @@ fn buttons() -> Vec<CreateActionRow> {
     ])]
 }
 
-fn is_not_found(error: &serenity::Error) -> bool {
+pub fn is_not_found(error: &serenity::Error) -> bool {
     matches!(
         error,
         serenity::Error::Http(HttpError::UnsuccessfulRequest(response))

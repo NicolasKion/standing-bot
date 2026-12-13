@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Result;
-use serenity::model::id::{ChannelId, GuildId, UserId};
+use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 
@@ -34,6 +34,11 @@ CREATE TABLE IF NOT EXISTS blue_contacts (
     contact_id INTEGER PRIMARY KEY,
     name       TEXT    NOT NULL,
     kind       TEXT    NOT NULL
+);
+CREATE TABLE IF NOT EXISTS login_alerts (
+    character_id INTEGER PRIMARY KEY,
+    channel_id   INTEGER NOT NULL,
+    message_id   INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS names (
     id        INTEGER PRIMARY KEY,
@@ -68,6 +73,13 @@ pub struct Home {
 pub struct TrackedList {
     pub id: i64,
     pub name: String,
+}
+
+/// The message that told an owner their character's EVE login stopped working.
+pub struct LoginAlert {
+    pub character_id: i64,
+    pub channel_id: ChannelId,
+    pub message_id: MessageId,
 }
 
 impl Character {
@@ -411,6 +423,46 @@ impl Store {
 
     pub async fn delete_character(&self, character_id: i64) -> Result<()> {
         sqlx::query("DELETE FROM characters WHERE character_id = ?")
+            .bind(character_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn login_alerts(&self) -> Result<Vec<LoginAlert>> {
+        let rows = sqlx::query("SELECT * FROM login_alerts")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let channel: i64 = row.try_get("channel_id")?;
+                let message: i64 = row.try_get("message_id")?;
+                Ok(LoginAlert {
+                    character_id: row.try_get("character_id")?,
+                    channel_id: ChannelId::new(channel.cast_unsigned()),
+                    message_id: MessageId::new(message.cast_unsigned()),
+                })
+            })
+            .collect()
+    }
+
+    /// Remembers the alert of a character, replacing an earlier one.
+    pub async fn set_login_alert(&self, alert: &LoginAlert) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO login_alerts (character_id, channel_id, message_id) VALUES (?, ?, ?)
+             ON CONFLICT (character_id) DO UPDATE
+             SET channel_id = excluded.channel_id, message_id = excluded.message_id",
+        )
+        .bind(alert.character_id)
+        .bind(alert.channel_id.get().cast_signed())
+        .bind(alert.message_id.get().cast_signed())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_login_alert(&self, character_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM login_alerts WHERE character_id = ?")
             .bind(character_id)
             .execute(&self.pool)
             .await?;

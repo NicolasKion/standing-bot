@@ -19,7 +19,7 @@ use crate::discord;
 use crate::esi::EsiError;
 use crate::sso::RefreshError;
 use crate::status::{self, Summary};
-use crate::store::{Character, ManagedContact};
+use crate::store::{Character, LoginAlert, ManagedContact};
 
 /// How often contacts are checked against ESI even if nothing changed, to
 /// repair contacts a player removed or edited by hand.
@@ -121,6 +121,7 @@ impl Syncer {
             .map(|c| c.character_id)
             .collect();
         self.app.set_network(network.clone());
+        self.clear_login_alerts(&characters).await?;
 
         for character in &characters {
             let id = character.character_id;
@@ -364,12 +365,58 @@ impl Syncer {
         let Some(home) = self.app.home() else {
             return;
         };
-        if let Err(error) = home.channel_id.say(&self.discord, message).await {
+        let message = match home.channel_id.say(&self.discord, message).await {
+            Ok(message) => message,
+            Err(error) => {
+                warn!(
+                    "could not post the login alert for {}: {error}",
+                    character.name
+                );
+                return;
+            }
+        };
+        let alert = LoginAlert {
+            character_id: character.character_id,
+            channel_id: message.channel_id,
+            message_id: message.id,
+        };
+        if let Err(error) = self.app.store.set_login_alert(&alert).await {
             warn!(
-                "could not post the login alert for {}: {error}",
+                "could not remember the login alert for {}: {error:#}",
                 character.name
             );
         }
+    }
+
+    /// Deletes the login alerts of characters that are linked again. A lost
+    /// login removes the character, so one that is back was added again.
+    async fn clear_login_alerts(&self, characters: &[Character]) -> Result<()> {
+        for alert in self.app.store.login_alerts().await? {
+            let back = characters
+                .iter()
+                .any(|c| c.character_id == alert.character_id && !c.unlink_requested);
+            if !back {
+                continue;
+            }
+            let deleted = alert
+                .channel_id
+                .delete_message(&self.discord, alert.message_id)
+                .await;
+            match deleted {
+                Ok(()) => {}
+                Err(error) if status::is_not_found(&error) => {}
+                Err(error) => {
+                    // Kept, so the next sync tries again.
+                    warn!("could not delete a login alert: {error}");
+                    continue;
+                }
+            }
+            self.app
+                .store
+                .delete_login_alert(alert.character_id)
+                .await?;
+        }
+        Ok(())
     }
 }
 
