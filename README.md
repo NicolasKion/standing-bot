@@ -21,6 +21,7 @@ The slash commands do the same and more. They answer privately and work in any c
 - `/standings-admin add user:<user> character:<name>` adds a character by its exact name for a member who cannot log in with it. The rest of the network sets it blue, but the bot cannot set contacts on that character, so its owner has to do that side by hand. A normal login later replaces it.
 - `/standings-admin blue name:<name>` makes every character in the network set a corporation or alliance blue, by its exact name. If a corporation and an alliance share the name, the alliance is used. `/standings-admin blue` without a name lists them, and `/standings-admin unblue name:<name>` removes one again. This only works one way: they have to set you blue themselves.
 - `/standings-admin killfeed` posts the kills and losses of the network's characters in the channel you run it in, kills in green and losses in red. Running it in another channel moves the feed there, and `/standings-admin killfeed off:True` stops it.
+- `/standings-admin telescope` connects a Telescope network, see [Telescope](#telescope).
 - `/standings-admin zkill` prints a [zKillBot](https://zkillboard.github.io/zkillbot/) filter to paste into `/zkillbot subscribe`. It matches the killmails of every character in the network. A long filter comes as a text file.
 - `/standings-admin kick character:<name>` removes one character and `/standings-admin kick user:<user>` removes all of a user's characters. The owner can link them again with `/standings auth`, so to keep someone out, take away their access to the channel.
 - `/standings access` shows which characters of the network are not on the tracked access list yet.
@@ -43,6 +44,21 @@ After `/standings-admin killfeed` the bot reads zKillboard's live feed (R2Z2) an
 After a restart the feed goes on where it stopped, as long as that is less than a day ago. Killmails older than 24 hours are not posted. While the feed is off the bot does not read R2Z2.
 
 R2Z2 limits requests per IP address. If several services on one address read it, put a caching proxy in front and point `R2Z2_URL` at it.
+
+## Telescope
+
+The bot can give the characters of the network access to a [Telescope](https://eve-telescope.com) intel network and take it away when they leave.
+
+1. Run `/standings-admin telescope` and click the button.
+2. Log in with a character that is manager of the Telescope network and pick it, or create a new one.
+
+The bot gets a token that only works for the access list of that network, as long as that character manages it.
+
+- `/standings-admin telescope` shows the connection, and why the last sync failed if it did.
+- `/standings-admin telescope role:<viewer|member|manager>` sets the role the characters get, `member` by default. A new role also reaches the characters that were added before. `manager` lets everyone in the channel decide who has access.
+- `/standings-admin telescope disconnect:True` takes away the access the bot gave and disconnects. Do this before connecting another network.
+
+The bot only touches access it added. Rows someone added in Telescope stay, even when that character leaves the channel. A role changed by hand stays too, until the character leaves. Removing an added character in Telescope does not last, the next sync adds it again: use `/standings-admin kick` or take away the channel.
 
 ## Setup
 
@@ -79,6 +95,7 @@ R2Z2 limits requests per IP address. If several services on one address read it,
 | `BIND_ADDR` | no | Default `0.0.0.0:8080` |
 | `DATABASE_PATH` | no | Default `/data/standing-bot.db` in the image |
 | `R2Z2_URL` | no | Base URL of zKillboard's killmail feed, default `https://r2z2.zkillboard.com/ephemeral` |
+| `TELESCOPE_URL` | no | Default `https://eve-telescope.com` |
 
 ### Plain Docker
 
@@ -101,4 +118,4 @@ The bot syncs a few seconds after a login, an unlink, or a member, role or chann
 
 EVE allows 1024 contacts per character, so that is the upper limit for the size of the network.
 
-The database stores EVE refresh tokens that can read and write the contacts of the linked characters. Keep the volume private.
+The database stores EVE refresh tokens that can read and write the contacts of the linked characters, and the Telescope token. Keep the volume private.

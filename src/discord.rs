@@ -21,6 +21,7 @@ use crate::access::Report;
 use crate::app::{App, LoginScopes};
 use crate::status::{self, truncate};
 use crate::store::{Character, Home, TrackedList};
+use crate::telescope::Permission;
 use crate::zkill;
 
 /// Discord returns at most this many members per request.
@@ -89,7 +90,7 @@ impl Handler {
 
     async fn command(
         &self,
-        http: &Http,
+        http: &Arc<Http>,
         command: &CommandInteraction,
     ) -> Result<EditInteractionResponse> {
         let reply = EditInteractionResponse::new();
@@ -106,7 +107,7 @@ impl Handler {
         // Admin commands work in any channel of the server.
         if matches!(
             name,
-            "whois" | "kick" | "add" | "blue" | "unblue" | "zkill" | "killfeed"
+            "whois" | "kick" | "add" | "blue" | "unblue" | "zkill" | "killfeed" | "telescope"
         ) {
             if command.guild_id != Some(home.guild_id) || !may_manage(command) {
                 return Ok(reply.content("Only members who can manage the server can run this."));
@@ -118,6 +119,7 @@ impl Handler {
                 "unblue" => self.unblue(command).await,
                 "zkill" => self.zkill(http, home).await,
                 "killfeed" => self.killfeed(http, command).await,
+                "telescope" => self.telescope(http, home, command).await,
                 _ => self.kick(command).await,
             };
         }
@@ -417,6 +419,136 @@ impl Handler {
         Ok(reply.content(
             "Done. Kills and losses of the network's characters are posted in this channel from now on. `/standings-admin killfeed off:True` stops it.",
         ))
+    }
+
+    /// Connects the network to a Telescope network, shows the connection,
+    /// changes the role its characters get there or disconnects.
+    async fn telescope(
+        &self,
+        http: &Arc<Http>,
+        home: Home,
+        command: &CommandInteraction,
+    ) -> Result<EditInteractionResponse> {
+        let reply = EditInteractionResponse::new();
+        let store = &self.app.store;
+        let disconnect = option(command, "disconnect")
+            .and_then(CommandDataOptionValue::as_bool)
+            .unwrap_or(false);
+        let connection = store.telescope_connection().await?;
+
+        if disconnect {
+            self.app.set_telescope_wait(None);
+            let Some(connection) = connection else {
+                return Ok(reply.content("Telescope is not connected."));
+            };
+            store.request_telescope_disconnect().await?;
+            self.app.sync.notify_one();
+            info!("{} disconnected Telescope", command.user.id);
+            return Ok(reply.content(format!(
+                "Disconnecting from **{}**. The access I gave there is removed in a few seconds.",
+                connection.network_name
+            )));
+        }
+
+        let new_role = option(command, "role").and_then(CommandDataOptionValue::as_str);
+        if let Some(role) = new_role {
+            store.set_telescope_permission(role.parse()?).await?;
+            info!("{} set the Telescope role to {role}", command.user.id);
+        }
+        let role = store.telescope_permission().await?.as_str();
+
+        let Some(connection) = connection else {
+            return self.connect_telescope(http, home, command, role).await;
+        };
+        if store.telescope_disconnect_requested().await? {
+            return Ok(reply.content(format!(
+                "Still disconnecting from **{}**. Try again in a moment.",
+                connection.network_name
+            )));
+        }
+        if new_role.is_some() {
+            self.app.sync.notify_one();
+            return Ok(reply.content(format!(
+                "Done. Characters of the network become **{role}** in **{}** in a few seconds. Roles someone changed by hand in Telescope stay as they are.",
+                connection.network_name
+            )));
+        }
+        let granted = store.telescope_grants(connection.network_id).await?.len();
+        let problem = self
+            .app
+            .telescope_error()
+            .map_or_else(String::new, |error| {
+                format!("\nThe last sync failed: {error}")
+            });
+        Ok(reply.content(truncate(format!(
+            "Connected to **{}**. Characters of the network get the role **{role}** there, and I added {granted} so far.{problem}\nUse `role` to change the role and `disconnect:True` to disconnect.",
+            connection.network_name
+        ))))
+    }
+
+    /// Answers with a link to Telescope and connects in the background once
+    /// the admin picked a network there.
+    async fn connect_telescope(
+        &self,
+        http: &Arc<Http>,
+        home: Home,
+        command: &CommandInteraction,
+        role: &str,
+    ) -> Result<EditInteractionResponse> {
+        let server = home.guild_id.to_partial_guild(http).await?.name;
+        let name: String = format!("Standing Bot ({server})")
+            .chars()
+            .take(100)
+            .collect();
+        let request = match self.app.telescope.request_connection(&name).await {
+            Ok(request) => request,
+            Err(error) => {
+                warn!("could not ask Telescope for a connection: {error:#}");
+                return Ok(EditInteractionResponse::new()
+                    .content("I cannot reach Telescope right now, try again in a bit."));
+            }
+        };
+        let button = CreateButton::new_link(&request.url).label("Connect Telescope");
+
+        let app = Arc::clone(&self.app);
+        let http = Arc::clone(http);
+        let command = command.clone();
+        let wait = tokio::spawn(async move {
+            let text = match app.telescope.wait_for_approval(&request).await {
+                Some(connection) => match app.store.set_telescope_connection(&connection).await {
+                    Ok(()) => {
+                        app.set_telescope_error(None);
+                        app.sync.notify_one();
+                        info!(
+                            "{} connected Telescope network {}",
+                            command.user.id, connection.network_id
+                        );
+                        format!(
+                            "Connected to **{}**. The characters of the network get access in a few seconds.",
+                            connection.network_name
+                        )
+                    }
+                    Err(error) => {
+                        error!("could not store the Telescope connection: {error:#}");
+                        "Something went wrong, run the command again.".to_owned()
+                    }
+                },
+                None => "The link has expired. Run the command again for a new one.".to_owned(),
+            };
+            let done = EditInteractionResponse::new()
+                .content(text)
+                .components(Vec::new());
+            if let Err(error) = command.edit_response(&http, done).await {
+                warn!("could not update the Telescope answer: {error}");
+            }
+        });
+        self.app.set_telescope_wait(Some(wait.abort_handle()));
+
+        Ok(EditInteractionResponse::new()
+            .content(format!(
+                "Log in with a character that manages your Telescope network and pick the network, or create a new one. Everyone in the standings network then becomes **{role}** there. The link works for 10 minutes and is only for you.",
+            ))
+            .components(vec![CreateActionRow::Buttons(vec![button])]))
     }
 
     /// The zKillBot filter for the characters of the network. A long one comes
@@ -869,6 +1001,25 @@ impl EventHandler for Handler {
                         CommandOptionType::Boolean,
                         "off",
                         "Stop posting kills and losses",
+                    )),
+                )
+                .add_option(
+                    sub(
+                        "telescope",
+                        "Give the network's characters access to a Telescope network",
+                    )
+                    .add_sub_option(Permission::ALL.into_iter().fold(
+                        CreateCommandOption::new(
+                            CommandOptionType::String,
+                            "role",
+                            "Role in the Telescope network",
+                        ),
+                        |option, role| option.add_string_choice(role.as_str(), role.as_str()),
+                    ))
+                    .add_sub_option(CreateCommandOption::new(
+                        CommandOptionType::Boolean,
+                        "disconnect",
+                        "Disconnect and take the access away again",
                     )),
                 )
                 .add_option(sub(

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use serenity::model::id::{ChannelId, UserId};
 use tokio::sync::Notify;
+use tokio::task::AbortHandle;
 use tracing::warn;
 
 use crate::access::Report;
@@ -13,6 +14,7 @@ use crate::config::Config;
 use crate::esi::Esi;
 use crate::sso::{ACCESS_LIST_SCOPE, RefreshError, Sso};
 use crate::store::{Character, Home, Store};
+use crate::telescope::Telescope;
 
 /// How many access lists of one character are looked at.
 const MAX_LISTS_PER_CHARACTER: usize = 25;
@@ -38,6 +40,7 @@ pub struct App {
     pub store: Store,
     pub sso: Sso,
     pub esi: Esi,
+    pub telescope: Telescope,
     /// Wakes the sync task after something changed.
     pub sync: Notify,
     logins: Mutex<HashMap<String, PendingLogin>>,
@@ -49,6 +52,10 @@ pub struct App {
     network: Mutex<Option<Arc<HashSet<i64>>>>,
     /// Access list names each user saw last, for autocomplete.
     list_names: Mutex<HashMap<UserId, Vec<String>>>,
+    /// Waits for an admin to approve the Telescope connection.
+    telescope_wait: Mutex<Option<AbortHandle>>,
+    /// Why the last Telescope sync failed, if it did.
+    telescope_error: Mutex<Option<String>>,
 }
 
 impl App {
@@ -57,6 +64,7 @@ impl App {
         store: Store,
         sso: Sso,
         esi: Esi,
+        telescope: Telescope,
         home: Option<Home>,
         feed_channel: Option<ChannelId>,
     ) -> Self {
@@ -65,6 +73,7 @@ impl App {
             store,
             sso,
             esi,
+            telescope,
             sync: Notify::new(),
             logins: Mutex::new(HashMap::new()),
             access_report: Mutex::new(None),
@@ -72,6 +81,8 @@ impl App {
             feed_channel: Mutex::new(feed_channel),
             network: Mutex::new(None),
             list_names: Mutex::new(HashMap::new()),
+            telescope_wait: Mutex::new(None),
+            telescope_error: Mutex::new(None),
         }
     }
 
@@ -96,6 +107,32 @@ impl App {
             .feed_channel
             .lock()
             .expect("feed channel lock poisoned") = channel;
+    }
+
+    /// Replaces the wait for a Telescope approval, so only the latest link
+    /// can connect the bot.
+    pub fn set_telescope_wait(&self, wait: Option<AbortHandle>) {
+        let mut current = self
+            .telescope_wait
+            .lock()
+            .expect("telescope wait lock poisoned");
+        if let Some(earlier) = std::mem::replace(&mut *current, wait) {
+            earlier.abort();
+        }
+    }
+
+    pub fn telescope_error(&self) -> Option<String> {
+        self.telescope_error
+            .lock()
+            .expect("telescope error lock poisoned")
+            .clone()
+    }
+
+    pub fn set_telescope_error(&self, error: Option<String>) {
+        *self
+            .telescope_error
+            .lock()
+            .expect("telescope error lock poisoned") = error;
     }
 
     /// The characters of the network, once the first sync has run.

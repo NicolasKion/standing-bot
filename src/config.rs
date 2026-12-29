@@ -21,6 +21,8 @@ pub struct Config {
     pub contact: String,
     /// Base URL of zKillboard's killmail feed, without a trailing slash.
     pub r2z2_url: String,
+    /// Base URL of Telescope, without a trailing slash.
+    pub telescope_url: String,
 }
 
 impl Config {
@@ -41,6 +43,11 @@ impl Config {
             contact: required("CONTACT")?,
             r2z2_url: optional("R2Z2_URL")
                 .unwrap_or_else(|| "https://r2z2.zkillboard.com/ephemeral".to_owned())
+                .trim()
+                .trim_end_matches('/')
+                .to_owned(),
+            telescope_url: optional("TELESCOPE_URL")
+                .unwrap_or_else(|| "https://eve-telescope.com".to_owned())
                 .trim()
                 .trim_end_matches('/')
                 .to_owned(),

@@ -8,6 +8,8 @@ use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 
+use crate::telescope::{Connection, Grant, Permission};
+
 /// How long a stored name is used before ESI is asked again.
 const NAME_KEPT_SECS: i64 = 30 * 24 * 60 * 60;
 
@@ -44,6 +46,13 @@ CREATE TABLE IF NOT EXISTS names (
     id        INTEGER PRIMARY KEY,
     name      TEXT    NOT NULL,
     stored_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS telescope_grants (
+    network_id   INTEGER NOT NULL,
+    character_id INTEGER NOT NULL,
+    access_id    INTEGER,
+    permission   TEXT    NOT NULL,
+    PRIMARY KEY (network_id, character_id)
 );
 ";
 
@@ -514,6 +523,103 @@ impl Store {
                 .await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// The Telescope network the bot is connected to.
+    pub async fn telescope_connection(&self) -> Result<Option<Connection>> {
+        let connection = self.setting("telescope_connection").await?;
+        let Some(connection) = connection.filter(|json| !json.is_empty()) else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str(&connection)?))
+    }
+
+    pub async fn set_telescope_connection(&self, connection: &Connection) -> Result<()> {
+        self.set_setting("telescope_disconnect", "0").await?;
+        self.set_setting("telescope_connection", &serde_json::to_string(connection)?)
+            .await
+    }
+
+    /// Whether an admin asked to disconnect. The sync does it, so it cannot
+    /// run into a sync that is giving access.
+    pub async fn telescope_disconnect_requested(&self) -> Result<bool> {
+        Ok(self.setting("telescope_disconnect").await?.as_deref() == Some("1"))
+    }
+
+    pub async fn request_telescope_disconnect(&self) -> Result<()> {
+        self.set_setting("telescope_disconnect", "1").await
+    }
+
+    /// Forgets the connection and the access the bot gave through it.
+    pub async fn clear_telescope_connection(&self, network_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM telescope_grants WHERE network_id = ?")
+            .bind(network_id)
+            .execute(&self.pool)
+            .await?;
+        self.set_setting("telescope_connection", "").await?;
+        self.set_setting("telescope_disconnect", "0").await
+    }
+
+    /// The role synced characters get in the Telescope network.
+    pub async fn telescope_permission(&self) -> Result<Permission> {
+        match self.setting("telescope_permission").await? {
+            Some(permission) => Ok(permission.parse()?),
+            None => Ok(Permission::default()),
+        }
+    }
+
+    pub async fn set_telescope_permission(&self, permission: Permission) -> Result<()> {
+        self.set_setting("telescope_permission", permission.as_str())
+            .await
+    }
+
+    /// Access the bot granted in a Telescope network, keyed by character id.
+    pub async fn telescope_grants(&self, network_id: i64) -> Result<HashMap<i64, Grant>> {
+        let rows = sqlx::query(
+            "SELECT character_id, access_id, permission FROM telescope_grants WHERE network_id = ?",
+        )
+        .bind(network_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let grant = Grant {
+                    access_id: row.try_get("access_id")?,
+                    permission: row.try_get("permission")?,
+                };
+                Ok((row.try_get("character_id")?, grant))
+            })
+            .collect()
+    }
+
+    pub async fn set_telescope_grant(
+        &self,
+        network_id: i64,
+        character_id: i64,
+        grant: &Grant,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO telescope_grants (network_id, character_id, access_id, permission)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (network_id, character_id) DO UPDATE
+             SET access_id = excluded.access_id, permission = excluded.permission",
+        )
+        .bind(network_id)
+        .bind(character_id)
+        .bind(grant.access_id)
+        .bind(&grant.permission)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_telescope_grant(&self, network_id: i64, character_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM telescope_grants WHERE network_id = ? AND character_id = ?")
+            .bind(network_id)
+            .bind(character_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
