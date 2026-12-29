@@ -11,6 +11,7 @@ mod sso;
 mod status;
 mod store;
 mod sync;
+mod telescope;
 mod web;
 mod zkill;
 
@@ -31,6 +32,7 @@ use crate::killfeed::Feed;
 use crate::sso::Sso;
 use crate::store::Store;
 use crate::sync::Syncer;
+use crate::telescope::Telescope;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -59,7 +61,16 @@ async fn main() -> Result<()> {
     }
     let feed_channel = store.feed_channel().await?;
     let esi = Esi::new(http.clone());
-    let app = Arc::new(App::new(config, store, sso, esi, home, feed_channel));
+    let telescope = Telescope::new(http.clone(), config.telescope_url.clone());
+    let app = Arc::new(App::new(
+        config,
+        store,
+        sso,
+        esi,
+        telescope,
+        home,
+        feed_channel,
+    ));
 
     let listener = TcpListener::bind(app.config.bind_addr)
         .await

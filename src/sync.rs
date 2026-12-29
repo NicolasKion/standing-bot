@@ -123,6 +123,19 @@ impl Syncer {
         self.app.set_network(network.clone());
         self.clear_login_alerts(&characters).await?;
 
+        // Before the contacts, since an ESI rate limit ends the sync early.
+        let desired = characters
+            .iter()
+            .filter(|c| network.contains(&c.character_id))
+            .map(|c| (c.character_id, c.name.clone()))
+            .collect();
+        let synced = self.sync_telescope(&desired).await;
+        if let Err(error) = &synced {
+            warn!("could not sync the Telescope network: {error:#}");
+        }
+        self.app
+            .set_telescope_error(synced.err().map(|error| format!("{error:#}")));
+
         for character in &characters {
             let id = character.character_id;
             let mut desired = HashSet::new();
@@ -180,6 +193,22 @@ impl Syncer {
             self.published = Some(text);
         }
         Ok(())
+    }
+
+    /// Brings the connected Telescope network in line, or disconnects it if
+    /// an admin asked for that.
+    async fn sync_telescope(&self, desired: &HashMap<i64, String>) -> Result<()> {
+        let App {
+            store, telescope, ..
+        } = &*self.app;
+        let Some(connection) = store.telescope_connection().await? else {
+            return Ok(());
+        };
+        if store.telescope_disconnect_requested().await? {
+            telescope.disconnect(store, &connection).await
+        } else {
+            telescope.sync(store, &connection, desired).await
+        }
     }
 
     /// Checks the network against the tracked access list, stores the result
