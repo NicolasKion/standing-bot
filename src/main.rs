@@ -2,6 +2,7 @@
 //! other to a positive standing.
 
 mod access;
+mod alerts;
 mod app;
 mod config;
 mod discord;

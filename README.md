@@ -22,6 +22,7 @@ The slash commands do the same and more. They answer privately and work in any c
 - `/standings-admin blue name:<name>` makes every character in the network set a corporation or alliance blue, by its exact name. If a corporation and an alliance share the name, the alliance is used. `/standings-admin blue` without a name lists them, and `/standings-admin unblue name:<name>` removes one again. This only works one way: they have to set you blue themselves.
 - `/standings-admin killfeed` posts the kills and losses of the network's characters in the channel you run it in, kills in green and losses in red. Running it in another channel moves the feed there, and `/standings-admin killfeed off:True` stops it.
 - `/standings-admin telescope` connects a Telescope network, see [Telescope](#telescope).
+- `/standings-admin acl-pings` pings you when the tracked access list needs a change, see [Access lists](#access-lists).
 - `/standings-admin zkill` prints a [zKillBot](https://zkillboard.github.io/zkillbot/) filter to paste into `/zkillbot subscribe`. It matches the killmails of every character in the network. A long filter comes as a text file.
 - `/standings-admin kick character:<name>` removes one character and `/standings-admin kick user:<user>` removes all of a user's characters. The owner can link them again with `/standings auth`, so to keep someone out, take away their access to the channel.
 - `/standings access` shows which characters of the network are not on the tracked access list yet.
@@ -36,6 +37,8 @@ The bot can check the network against one in-game access list, for example the o
 3. From then on the pinned status message and `/standings access` show what has to change on the list: characters of the network that are missing, sorted by name with their Discord account, and characters that are on the list by name but not in the network.
 
 A character counts as on the list only if it has an entry of its own. One that gets in through its corporation or alliance loses access the moment it leaves, so it is reported as missing, marked "corp only" or "alliance only". A blocked character, corporation or alliance is marked "blocked".
+
+`/standings-admin acl-pings` makes the bot ping you whenever someone new has to be added to the list or removed from it. `user:<user>` picks another admin instead, and `off:True` stops it. One person gets the pings at a time. They come in a private thread in the network channel, which only that person and members with Manage Threads can see. The bot needs Create Private Threads and Send Messages in Threads there.
 
 ## Kill feed
 
@@ -66,7 +69,7 @@ The bot only touches access it added. Rows someone added in Telescope stay, even
 
 1. Create an application at https://discord.com/developers/applications and add a bot to it.
 2. Under Bot, turn on Server Members Intent and copy the token.
-3. Invite it with the scopes `bot` and `applications.commands` and the permissions View Channels, Send Messages and Pin Messages.
+3. Invite it with the scopes `bot` and `applications.commands` and the permissions View Channels, Send Messages, Pin Messages, Create Private Threads and Send Messages in Threads.
 4. Turn off Public Bot there if you do not want others to invite your instance. One instance serves one server.
 
 ### 2. EVE application

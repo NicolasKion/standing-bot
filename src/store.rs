@@ -8,6 +8,7 @@ use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 
+use crate::alerts::Announced;
 use crate::telescope::{Connection, Grant, Permission};
 
 /// How long a stored name is used before ESI is asked again.
@@ -338,6 +339,51 @@ impl Store {
         self.set_setting("access_list_id", &list.id.to_string())
             .await?;
         self.set_setting("access_list_name", &list.name).await
+    }
+
+    /// The admin who gets pinged when the tracked access list needs a change.
+    pub async fn acl_alert_user(&self) -> Result<Option<UserId>> {
+        let id = self.setting("acl_alert_user_id").await?;
+        Ok(id
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|&id| id != 0)
+            .map(UserId::new))
+    }
+
+    /// Sets who gets pinged, or stops the pings with `None`. A new admin is
+    /// told about everything that is open.
+    pub async fn set_acl_alert_user(&self, user: Option<UserId>) -> Result<()> {
+        self.set_acl_announced(&Announced::default()).await?;
+        let id = user.map_or(0, UserId::get);
+        self.set_setting("acl_alert_user_id", &id.to_string()).await
+    }
+
+    /// The private thread the pings are posted in.
+    pub async fn acl_alert_thread(&self) -> Result<Option<ChannelId>> {
+        let id = self.setting("acl_alert_thread_id").await?;
+        Ok(id
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|&id| id != 0)
+            .map(ChannelId::new))
+    }
+
+    pub async fn set_acl_alert_thread(&self, thread: Option<ChannelId>) -> Result<()> {
+        let id = thread.map_or(0, ChannelId::get);
+        self.set_setting("acl_alert_thread_id", &id.to_string())
+            .await
+    }
+
+    /// The access list changes the admin was already pinged about.
+    pub async fn acl_announced(&self) -> Result<Announced> {
+        match self.setting("acl_announced").await? {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(Announced::default()),
+        }
+    }
+
+    pub async fn set_acl_announced(&self, announced: &Announced) -> Result<()> {
+        self.set_setting("acl_announced", &serde_json::to_string(announced)?)
+            .await
     }
 
     async fn setting(&self, key: &'static str) -> Result<Option<String>> {

@@ -143,10 +143,18 @@ impl Membership {
 /// A network character without an entry of its own on the tracked list.
 #[derive(Debug, Clone)]
 pub struct Outstanding {
+    pub character_id: i64,
     pub name: String,
     pub owner: UserId,
     /// Why it is listed, never `Verdict::Allowed`.
     pub verdict: Verdict,
+}
+
+/// A character with its own entry on the tracked list that is not in the network.
+#[derive(Debug, Clone)]
+pub struct Extra {
+    pub character_id: i64,
+    pub name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -156,8 +164,8 @@ pub enum Outcome {
     Checked {
         /// Network characters without an entry of their own on the list.
         missing: Vec<Outstanding>,
-        /// Names of characters with their own entry that are not in the network.
-        extra: Vec<String>,
+        /// Characters with their own entry that are not in the network.
+        extra: Vec<Extra>,
     },
 }
 

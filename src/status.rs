@@ -90,7 +90,7 @@ pub fn access_section(report: Option<&Report>) -> String {
             "\nNot linked, remove from the ACL ({}):",
             extra.len()
         ));
-        text.push_str(&code_block(extra.iter().cloned()));
+        text.push_str(&code_block(extra.iter().map(|entry| entry.name.clone())));
     }
     text.trim_end().to_owned()
 }
@@ -181,9 +181,9 @@ mod tests {
     use serenity::all::UserId;
 
     use super::*;
-    use crate::access::Outstanding;
+    use crate::access::{Extra, Outstanding};
 
-    fn report(missing: Vec<Outstanding>, extra: Vec<String>) -> Report {
+    fn report(missing: Vec<Outstanding>, extra: Vec<Extra>) -> Report {
         Report {
             list_name: "Home".to_owned(),
             checked_at: SystemTime::now(),
@@ -193,6 +193,7 @@ mod tests {
 
     fn outstanding(name: &str, owner: u64) -> Outstanding {
         Outstanding {
+            character_id: 1,
             name: name.to_owned(),
             owner: UserId::new(owner),
             verdict: Verdict::NotListed,
@@ -235,7 +236,11 @@ mod tests {
 
     #[test]
     fn extra_characters_are_listed_for_removal() {
-        let text = access_section(Some(&report(Vec::new(), vec!["Gamma".to_owned()])));
+        let gamma = Extra {
+            character_id: 3,
+            name: "Gamma".to_owned(),
+        };
+        let text = access_section(Some(&report(Vec::new(), vec![gamma])));
         assert!(
             text.contains("Not linked, remove from the ACL (1):\n```\nGamma\n```"),
             "{text}"

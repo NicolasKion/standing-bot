@@ -13,7 +13,8 @@ use anyhow::Result;
 use serenity::http::Http;
 use tracing::{debug, error, info, warn};
 
-use crate::access::{AccessList, Outcome, Outstanding, Report, Verdict};
+use crate::access::{AccessList, Extra, Outcome, Outstanding, Report, Verdict};
+use crate::alerts;
 use crate::app::App;
 use crate::discord;
 use crate::esi::EsiError;
@@ -180,6 +181,9 @@ impl Syncer {
             .filter(|c| network.contains(&c.character_id))
             .collect();
         self.check_access(&in_network).await?;
+        if let Err(error) = alerts::announce(&self.app, &self.discord, &members).await {
+            warn!("could not ping about the access list: {error:#}");
+        }
 
         let owners: HashSet<_> = in_network.iter().map(|c| c.discord_user_id).collect();
         let summary = Summary {
@@ -238,6 +242,7 @@ impl Syncer {
                 .find(|c| c.character_id == affiliation.character_id);
             if let (Some(character), false) = (character, verdict == Verdict::Allowed) {
                 outstanding.push(Outstanding {
+                    character_id: character.character_id,
                     name: character.name.clone(),
                     owner: character.discord_user_id,
                     verdict,
@@ -255,16 +260,17 @@ impl Syncer {
                 HashMap::new()
             }
         };
-        let mut extra: Vec<String> = extra_ids
+        let mut extra: Vec<Extra> = extra_ids
             .iter()
-            .map(|id| {
-                names
+            .map(|id| Extra {
+                character_id: *id,
+                name: names
                     .get(id)
                     .cloned()
-                    .unwrap_or_else(|| format!("character {id}"))
+                    .unwrap_or_else(|| format!("character {id}")),
             })
             .collect();
-        extra.sort_by_cached_key(|name| name.to_lowercase());
+        extra.sort_by_cached_key(|entry| entry.name.to_lowercase());
 
         self.app.set_access_report(Some(Report {
             list_name: list.name,

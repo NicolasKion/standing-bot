@@ -18,6 +18,7 @@ use serenity::async_trait;
 use tracing::{error, info, warn};
 
 use crate::access::Report;
+use crate::alerts;
 use crate::app::{App, LoginScopes};
 use crate::status::{self, truncate};
 use crate::store::{Character, Home, TrackedList};
@@ -107,7 +108,15 @@ impl Handler {
         // Admin commands work in any channel of the server.
         if matches!(
             name,
-            "whois" | "kick" | "add" | "blue" | "unblue" | "zkill" | "killfeed" | "telescope"
+            "whois"
+                | "kick"
+                | "add"
+                | "blue"
+                | "unblue"
+                | "zkill"
+                | "killfeed"
+                | "telescope"
+                | "acl-pings"
         ) {
             if command.guild_id != Some(home.guild_id) || !may_manage(command) {
                 return Ok(reply.content("Only members who can manage the server can run this."));
@@ -120,6 +129,7 @@ impl Handler {
                 "zkill" => self.zkill(http, home).await,
                 "killfeed" => self.killfeed(http, command).await,
                 "telescope" => self.telescope(http, home, command).await,
+                "acl-pings" => self.acl_pings(http, home, command).await,
                 _ => self.kick(command).await,
             };
         }
@@ -243,6 +253,7 @@ impl Handler {
         self.app.store.set_home(home).await?;
         if moved {
             self.app.store.clear_status_message().await?;
+            self.app.store.set_acl_alert_thread(None).await?;
         }
         self.app.set_home(home);
         info!("set up in server {guild_id}, channel {channel_id}");
@@ -419,6 +430,52 @@ impl Handler {
         Ok(reply.content(
             "Done. Kills and losses of the network's characters are posted in this channel from now on. `/standings-admin killfeed off:True` stops it.",
         ))
+    }
+
+    /// Pings the caller, or the given user, in a private thread whenever the
+    /// tracked access list needs a change, or stops doing so.
+    async fn acl_pings(
+        &self,
+        http: &Http,
+        home: Home,
+        command: &CommandInteraction,
+    ) -> Result<EditInteractionResponse> {
+        let reply = EditInteractionResponse::new();
+        let store = &self.app.store;
+        let off = option(command, "off")
+            .and_then(CommandDataOptionValue::as_bool)
+            .unwrap_or(false);
+        if off {
+            store.set_acl_alert_user(None).await?;
+            info!("{} turned the access list pings off", command.user.id);
+            return Ok(reply.content("Nobody is pinged about the access list anymore."));
+        }
+
+        let user = option(command, "user")
+            .and_then(|value| value.as_user_id())
+            .unwrap_or(command.user.id);
+        let thread = match alerts::open_thread(http, home.channel_id, user).await {
+            Ok(thread) => thread,
+            Err(error) => {
+                warn!("could not open a private thread for {user}: {error:#}");
+                return Ok(reply.content(format!(
+                    "I cannot open a private thread with <@{user}> in <#{}>. Give me Create Private Threads and Send Messages in Threads there, make sure they can see the channel, then run this again.",
+                    home.channel_id
+                )));
+            }
+        };
+        store.set_acl_alert_thread(Some(thread)).await?;
+        store.set_acl_alert_user(Some(user)).await?;
+        self.app.sync.notify_one();
+        info!("{} set the access list pings to {user}", command.user.id);
+        let untracked = if store.tracked_list().await?.is_none() {
+            " No access list is tracked yet, pick one with `/standings access-list` first."
+        } else {
+            ""
+        };
+        Ok(reply.content(format!(
+            "Done. I ping <@{user}> in <#{thread}> when someone has to be added to the access list or removed from it.{untracked} `/standings-admin acl-pings off:True` stops it."
+        )))
     }
 
     /// Connects the network to a Telescope network, shows the connection,
@@ -1020,6 +1077,18 @@ impl EventHandler for Handler {
                         CommandOptionType::Boolean,
                         "disconnect",
                         "Disconnect and take the access away again",
+                    )),
+                )
+                .add_option(
+                    sub(
+                        "acl-pings",
+                        "Ping an admin in a private thread when the access list needs a change",
+                    )
+                    .add_sub_option(user("Who to ping, you if left out"))
+                    .add_sub_option(CreateCommandOption::new(
+                        CommandOptionType::Boolean,
+                        "off",
+                        "Stop the pings",
                     )),
                 )
                 .add_option(sub(
